@@ -219,6 +219,10 @@ pub struct Settings {
     pub edge_side: EdgeSide,
     /// Where along that edge (0 = left / top, 1 = right / bottom).
     pub edge_pos: f32,
+    /// This device as a second screen: how big things are on it, and whether its own mouse,
+    /// keyboard and touches work the main computer too.
+    pub second_screen_text: crate::second_screen::TextSize,
+    pub second_screen_input: bool,
     /// Windows: where the session window was when it closed, per host, newest first.
     pub window_places: Vec<crate::placement::WindowPlace>,
 }
@@ -244,6 +248,8 @@ impl Default for Settings {
             show_toolbar: true,
             edge_side: EdgeSide::Top,
             edge_pos: 0.5,
+            second_screen_text: Default::default(),
+            second_screen_input: false,
             window_places: Vec::new(),
         }
     }
@@ -367,6 +373,7 @@ impl Settings {
             regions: self.composes_regions(),
             sharp_pointer: false,
             resume_privacy: false,
+            second_screen: None,
         }
     }
 }
@@ -848,6 +855,7 @@ mod tests {
             via: "",
             mac_via: "",
             os: crate::proto::OS_MAC,
+            caps: 0,
             id: id.into(),
         }
     }
