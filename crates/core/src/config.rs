@@ -184,8 +184,9 @@ impl EdgeSide {
 
 pub const FPS_CHOICES: [u16; 5] = [30, 60, 90, 120, 144];
 
-/// This viewer composes region updates (client/src/win/regions.rs, ViewerRegions.swift).
-pub const COMPOSES_REGIONS: bool = cfg!(any(windows, target_os = "macos", target_arch = "wasm32"));
+/// This viewer composes region updates (client/src/win/regions.rs, ViewerRegions.swift,
+/// linux/src/regions.rs, web viewer).
+pub const COMPOSES_REGIONS: bool = cfg!(any(windows, target_os = "macos", target_os = "linux", target_arch = "wasm32"));
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]

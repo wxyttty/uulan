@@ -160,7 +160,8 @@ impl MainView {
             // Without "留在托盘", closing the main window quits (stopping the host too).
             let state = state.clone();
             window.on_window_should_close(cx, move |_, cx| {
-                if !state.read(cx).cfg.ui.close_to_tray {
+                // Linux has no tray host in this build: closing the window always quits.
+                if !state.read(cx).cfg.ui.close_to_tray || !cfg!(any(windows, target_os = "macos")) {
                     state.update(cx, |s, cx| s.quit(cx));
                 }
                 true
@@ -1527,7 +1528,10 @@ impl MainView {
         } else {
             "开启后局域网小字与代码边缘更锐利，需双方硬件支持；不支持时自动回退 4:2:0"
         };
-        let key_map = self.key_map_rows(st.keys(), &theme, cx);
+        let linux_default = cfg!(target_os = "linux") && st.key_map.is_none();
+        let effective_keys = if linux_default { KeyMap::DIRECT } else { st.keys() };
+        let default_keys = if cfg!(target_os = "linux") { KeyMap::DIRECT } else { KeyMap::default() };
+        let key_map = self.key_map_rows(effective_keys, default_keys, &theme, cx);
         let fullscreen_tip = if cfg!(target_os = "macos") {
             "连接后直接无边框全屏（⌃⌥⇧F 切换）"
         } else {
@@ -1675,9 +1679,21 @@ impl MainView {
     }
 
     /// 按键映射: what each modifier key here is on a computer of the other kind, one to one.
-    fn key_map_rows(&self, keys: KeyMap, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn key_map_rows(
+        &self,
+        keys: KeyMap,
+        default_keys: KeyMap,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let (here, there, hint) = if cfg!(target_os = "macos") {
             (OS_MAC, OS_WINDOWS, "控制 Windows 时，这台 Mac 的修饰键对应对方的哪个键")
+        } else if cfg!(target_os = "linux") {
+            (
+                OS_WINDOWS,
+                OS_MAC,
+                "控制 Mac 时，这台电脑的修饰键对应对方的哪个键（Linux 默认物理键位：Ctrl 仍发 Control，Win 是 Command；改动后保存为显式映射）",
+            )
         } else {
             (OS_WINDOWS, OS_MAC, "控制 Mac 时，这台电脑的修饰键对应对方的哪个键")
         };
@@ -1694,9 +1710,15 @@ impl MainView {
                     this.set_key_map(cx, |keys| keys.set(key, to));
                 }),
             );
-            let tip = match (key, keys == KeyMap::default()) {
+            let tip = match (key, keys == default_keys) {
                 (ModKey::Ctrl, true) if cfg!(windows) => Some("Ctrl+C/V/Z 就是对方的 ⌘C/V/Z".into()),
                 (ModKey::Win, true) if cfg!(target_os = "macos") => Some("⌘C/V/Z 就是对方的 Ctrl+C/V/Z".into()),
+                (ModKey::Ctrl, true) if cfg!(target_os = "linux") => {
+                    Some("Linux 默认物理键位：Ctrl+C/V/Z 就是对方的 Control+C/V/Z".into())
+                }
+                (ModKey::Win, true) if cfg!(target_os = "linux") => {
+                    Some("Win 键就是 Mac 的 Command：Win+Tab 切换应用，Win+C 复制".into())
+                }
                 _ => None,
             };
             rows = rows.child(setting_row(format!("{} 键", key.name(here)), tip, choice, i == 0, theme));
@@ -1704,8 +1726,10 @@ impl MainView {
         let reset = Button::new("reset-keys")
             .label("还原默认按键")
             .small()
-            .disabled(keys == KeyMap::default())
-            .on_click(cx.listener(|this, _, _, cx| this.set_key_map(cx, |keys| *keys = KeyMap::default())));
+            .disabled(keys == default_keys)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_key_map(cx, move |keys| *keys = default_keys)
+            }));
         rows = rows.child(setting_row(
             "一一对应",
             Some("改了一个键，原来占用它的键会自动换过来，不会有两个键变成同一个".into()),
@@ -1718,7 +1742,11 @@ impl MainView {
 
     fn set_key_map(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut KeyMap)) {
         self.state.update(cx, |s, cx| {
-            let mut keys = s.cfg.settings.keys();
+            let mut keys = if cfg!(target_os = "linux") && s.cfg.settings.key_map.is_none() {
+                KeyMap::DIRECT
+            } else {
+                s.cfg.settings.keys()
+            };
             change(&mut keys);
             s.cfg.settings.set_keys(keys);
             s.save();

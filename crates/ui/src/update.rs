@@ -12,6 +12,17 @@ use std::process::Command;
 use std::time::Duration;
 use uulan_core::update::{self, Channel, Update, RELEASES_URL};
 
+/// 发布列表地址；环境变量 `UULAN_UPDATE_REPO=owner/repo` 可覆盖默认上游仓库（Linux 版在
+/// 启动时设置为自己的仓库）。
+fn releases_url() -> String {
+    if let Ok(repo) = std::env::var("UULAN_UPDATE_REPO") {
+        if !repo.trim().is_empty() {
+            return format!("https://api.github.com/repos/{}/releases?per_page=40", repo.trim());
+        }
+    }
+    RELEASES_URL.to_string()
+}
+
 /// 应用内安装更新的阶段。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum InstallStage {
@@ -68,7 +79,7 @@ pub fn check_now(current: &str) -> Result<Option<Update>, String> {
             "Accept: application/vnd.github+json",
             "--user-agent",
             "uulan-update-check",
-            RELEASES_URL,
+            &releases_url(),
         ])
         .output()
         .map_err(|e| format!("运行 curl 失败：{e}"))?;
@@ -133,6 +144,10 @@ fn intel_mac() -> bool {
 
 /// 这一版发布页是否直接提供了本机安装包的 HTTPS 下载链接。
 pub fn can_auto_install(u: &Update) -> bool {
+    // Linux builds are source ports; there is no Linux release asset to download and launch.
+    if cfg!(target_os = "linux") {
+        return false;
+    }
     u.asset_url(asset(u)).is_some_and(|url| url.starts_with("https://"))
 }
 
@@ -324,7 +339,8 @@ mod tests {
         };
         assert!(!can_auto_install(&u));
         u.assets[0].url = "https://github.com/jizizr/uulan/releases/download/v0.5.0/pkg".into();
-        assert!(can_auto_install(&u));
+        // Linux builds have no release asset to auto-install.
+        assert_eq!(can_auto_install(&u), !cfg!(target_os = "linux"));
     }
 
     /// Against the real GitHub (network): `cargo test -p uulan-ui live_update_check -- --ignored --nocapture`.
