@@ -448,6 +448,7 @@ fn run_viewer(host: &str, args: &[String]) -> Result<()> {
         regions: flag(args, "--regions"),
         sharp_pointer: false,
         resume_privacy: false,
+        second_screen: None,
     };
     let client = net::connect(host, port, &params)?;
     client.signal_video_ready();
@@ -469,5 +470,13 @@ fn run_viewer(host: &str, args: &[String]) -> Result<()> {
         };
         net::connect(host, port, &p)
     };
-    headless::run(client, &headless::HeadlessOptions { dump, seconds }, again)
+    headless::run(
+        client,
+        &headless::HeadlessOptions {
+            dump,
+            seconds,
+            second_screen: false,
+        },
+        again,
+    )
 }

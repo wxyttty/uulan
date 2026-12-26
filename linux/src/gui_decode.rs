@@ -2,20 +2,64 @@
 //! the GTK main thread.
 
 use crate::avdec::Decoder;
+use crate::regions::PlainFast;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::*};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uulan_core::files::ClipFiles;
 use uulan_core::net::{now_us, Event, Frame, InputSender, Stats};
 use uulan_core::session::bye_message;
 
+/// A BGRA frame shared with the compositor canvas without copying. GTK's `Bytes` keeps the
+/// `Arc` alive until the texture is released; `make_mut` clones only when the previous frame is
+/// still on screen.
+#[derive(Clone)]
+pub struct BgraFrame(Arc<Vec<u8>>);
+
+impl BgraFrame {
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(bytes))
+    }
+
+    pub fn make_mut(&mut self) -> &mut Vec<u8> {
+        Arc::make_mut(&mut self.0)
+    }
+
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
+impl std::ops::Deref for BgraFrame {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for BgraFrame {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl AsRef<[u8]> for BgraFrame {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
 pub struct Decoded {
     pub w: u32,
     pub h: u32,
-    pub bgra: Vec<u8>,
+    pub bgra: BgraFrame,
     pub capture_us: Option<u64>,
 }
 
@@ -151,21 +195,42 @@ fn decode_loop_regions(
     };
     shared.chroma.store(if chroma_444 { 1 } else { 0 }, Relaxed);
     eprintln!(
-        "decode: {} using region compositor ({} {})",
+        "decode: {} using region compositor ({})",
         if hevc { "HEVC" } else { "H.264" },
         if chroma_444 { "4:4:4" } else { "4:2:0" },
-        shared.decoder_hw.load(Relaxed).then_some("").unwrap_or("")
     );
     let mut skip_until_key = false;
+    let mut logged_hw = false;
     let mut errors = 0u32;
     let mut batch: Vec<Frame> = Vec::with_capacity(16);
+    // A sustained run of whole pictures means the host left region updates for a full-frame
+    // stream (video/animation). Show those zero-copy through VAAPI/dmabuf instead of converting
+    // and uploading every frame on the CPU; coming back to a region packet rebuilds the canvas
+    // from the next plain keyframe.
+    const FAST_PLAIN_AFTER: u32 = 6;
+    let mut plain_streak = 0u32;
+    let mut prefer_dmabuf = false;
+    let mut canvas_stale = false;
+    let mut last_key_req: Option<Instant> = None;
 
     while !shared.stop.load(Relaxed) {
         let first = match frames.recv_timeout(Duration::from_millis(10)) {
             Ok(f) => f,
             Err(RecvTimeoutError::Timeout) => {
-                if skip_until_key {
-                    input.request_keyframe_throttled();
+                if skip_until_key && input.request_keyframe_throttled() {
+                    last_key_req = Some(Instant::now());
+                }
+                // The host normally sends a keyframe on connect, but a lost initial packet or a
+                // display that was asleep when the session opened can leave it silent forever.
+                // Retry once a second until the first picture arrives.
+                if !shared.has_frame.load(Relaxed)
+                    && last_key_req.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                {
+                    input.request_keyframe();
+                    last_key_req = Some(Instant::now());
+                    if std::env::var_os("UULAN_STATS_LOG").is_some() {
+                        eprintln!("decode: no picture yet; requesting a keyframe");
+                    }
                 }
                 continue;
             }
@@ -178,11 +243,8 @@ fn decode_loop_regions(
         }
         stats.record_decode_queue_len(batch.len() as u32);
 
-        let target_fps = stats.target_fps.load(Relaxed).max(1) as u64;
-        let interval = 1_000_000 / target_fps;
-        let oldest_age = now_us().saturating_sub(batch[0].assembled_us);
-        let behind = oldest_age > interval * 2 || batch.len() > 6;
-
+        // Region packets are delta-coded: dropping one would require a fresh full keyframe.
+        // Telemetry (decode time and queueing) lets the host lower fps/bitrate instead.
         if skip_until_key {
             if let Some(k) = batch.iter().rposition(|f| f.key && !f.region) {
                 if k > 0 {
@@ -191,31 +253,12 @@ fn decode_loop_regions(
                 batch.drain(..k);
                 skip_until_key = false;
                 comp.invalidate();
+                plain_streak = 0;
+                prefer_dmabuf = false;
+                canvas_stale = false;
             } else {
                 stats.record_drop_decode(batch.len() as u64);
                 batch.clear();
-                input.request_keyframe_throttled();
-                continue;
-            }
-        } else if behind {
-            if let Some(k) = batch.iter().rposition(|f| f.key && !f.region) {
-                if k > 0 {
-                    stats.record_drop_decode(k as u64);
-                    batch.drain(..k);
-                    comp.invalidate();
-                } else if batch.len() > 3 {
-                    stats.record_drop_decode(batch.len() as u64);
-                    batch.clear();
-                    comp.invalidate();
-                    skip_until_key = true;
-                    input.request_keyframe_throttled();
-                    continue;
-                }
-            } else {
-                stats.record_drop_decode(batch.len() as u64);
-                batch.clear();
-                comp.invalidate();
-                skip_until_key = true;
                 input.request_keyframe_throttled();
                 continue;
             }
@@ -232,20 +275,96 @@ fn decode_loop_regions(
                 }
                 skip_until_key = false;
                 comp.invalidate();
+                plain_streak = 0;
+                prefer_dmabuf = false;
+                canvas_stale = false;
             }
             let decode_start = now_us();
             stats.record_queue_wait(decode_start.saturating_sub(f.assembled_us));
-            let res = comp.apply(&f);
+            if f.region && canvas_stale {
+                // Last pictures went out as dmabufs, so the CPU canvas is stale. Region
+                // packets are delta-coded: request a plain keyframe to rebuild it.
+                stats.record_drop_decode(1);
+                comp.invalidate();
+                skip_until_key = true;
+                input.request_keyframe_throttled();
+                if std::env::var_os("UULAN_STATS_LOG").is_some() {
+                    eprintln!("decode: region update after plain dmabuf; rebuilding canvas");
+                }
+                plain_streak = 0;
+                prefer_dmabuf = false;
+                canvas_stale = false;
+                continue;
+            }
+            let can_dmabuf = !f.region
+                && prefer_dmabuf
+                && comp.is_hardware()
+                && !shared.dmabuf_disabled.load(Relaxed);
+            let res = if can_dmabuf {
+                comp.apply_plain_fast(&f)
+            } else {
+                comp.apply(&f).map(PlainFast::Cpu)
+            };
             stats.record_decode(now_us().saturating_sub(decode_start));
             match res {
-                Ok(d) => {
+                Ok(out) => {
                     errors = 0;
-                    if !shared.has_frame.swap(true, Relaxed) {
-                        shared
-                            .stream_size
-                            .store(((d.w as u64) << 32) | d.h as u64, Relaxed);
+                    if f.region {
+                        plain_streak = 0;
+                        prefer_dmabuf = false;
+                        canvas_stale = false;
                     }
-                    *shared.latest.lock().unwrap() = Some(DecodedFrame::Cpu(d));
+                    let hw = comp.is_hardware();
+                    shared.decoder_hw.store(hw, Relaxed);
+                    if !logged_hw {
+                        logged_hw = true;
+                        eprintln!(
+                            "decode: region decoder {}",
+                            if hw { "VAAPI hardware" } else { "software" }
+                        );
+                    }
+                    match out {
+                        PlainFast::Cpu(d) => {
+                            if !f.region {
+                                if can_dmabuf {
+                                    // The hardware decoder fell back to software.
+                                    plain_streak = 0;
+                                    prefer_dmabuf = false;
+                                } else if shared.dmabuf_disabled.load(Relaxed) {
+                                    plain_streak = 0;
+                                    prefer_dmabuf = false;
+                                } else {
+                                    plain_streak = plain_streak.saturating_add(1);
+                                    if plain_streak >= FAST_PLAIN_AFTER && hw {
+                                        prefer_dmabuf = true;
+                                        if std::env::var_os("UULAN_STATS_LOG").is_some() {
+                                            eprintln!(
+                                                "decode: switching plain pictures to VAAPI dmabuf"
+                                            );
+                                        }
+                                    }
+                                }
+                                canvas_stale = false;
+                            }
+                            if !shared.has_frame.swap(true, Relaxed) {
+                                shared
+                                    .stream_size
+                                    .store(((d.w as u64) << 32) | d.h as u64, Relaxed);
+                            }
+                            *shared.latest.lock().unwrap() = Some(DecodedFrame::Cpu(d));
+                        }
+                        PlainFast::Dmabuf(dm) => {
+                            plain_streak = 0;
+                            canvas_stale = true;
+                            let (w, h) = (dm.width, dm.height);
+                            if !shared.has_frame.swap(true, Relaxed) {
+                                shared
+                                    .stream_size
+                                    .store(((w as u64) << 32) | h as u64, Relaxed);
+                            }
+                            *shared.latest.lock().unwrap() = Some(DecodedFrame::Dmabuf(dm));
+                        }
+                    }
                 }
                 Err(e) => {
                     errors += 1;
@@ -253,6 +372,9 @@ fn decode_loop_regions(
                     comp.invalidate();
                     skip_until_key = true;
                     input.request_keyframe_throttled();
+                    plain_streak = 0;
+                    prefer_dmabuf = false;
+                    canvas_stale = false;
                     if errors > 30 {
                         *shared.end.lock().unwrap() = Some(format!("画面解码连续失败：{e:#}"));
                         return;
@@ -288,13 +410,23 @@ fn decode_loop(
     let mut errors = 0u32;
     let mut timings: VecDeque<(u32, Option<u64>)> = VecDeque::with_capacity(48);
     let mut batch: Vec<Frame> = Vec::with_capacity(16);
+    let mut last_key_req: Option<Instant> = None;
 
     while !shared.stop.load(Relaxed) {
         let first = match frames.recv_timeout(Duration::from_millis(10)) {
             Ok(f) => f,
             Err(RecvTimeoutError::Timeout) => {
-                if skip_until_key {
-                    input.request_keyframe_throttled();
+                if skip_until_key && input.request_keyframe_throttled() {
+                    last_key_req = Some(Instant::now());
+                }
+                if !shared.has_frame.load(Relaxed)
+                    && last_key_req.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                {
+                    input.request_keyframe();
+                    last_key_req = Some(Instant::now());
+                    if std::env::var_os("UULAN_STATS_LOG").is_some() {
+                        eprintln!("decode: no picture yet; requesting a keyframe");
+                    }
                 }
                 continue;
             }
@@ -307,10 +439,13 @@ fn decode_loop(
         }
         stats.record_decode_queue_len(batch.len() as u32);
 
+        // Hardware decoding feeds every frame like the Android viewer: dropping P-frames
+        // would wait for (and request) a new keyframe, causing bandwidth spikes and stalls.
+        // Queue-wait telemetry lets the host lower fps/bitrate if the stream outpaces it.
         let target_fps = stats.target_fps.load(Relaxed).max(1) as u64;
         let interval = 1_000_000 / target_fps;
         let oldest_age = now_us().saturating_sub(batch[0].assembled_us);
-        let behind = oldest_age > interval * 2 || batch.len() > 6;
+        let behind = !decoder.is_hw() && (oldest_age > interval * 2 || batch.len() > 6);
 
         if skip_until_key {
             if let Some(k) = batch.iter().rposition(|f| f.key) {
@@ -360,34 +495,50 @@ fn decode_loop(
             }
             let ps = stats.pending_size.load(Relaxed);
             if ps != 0 && (f.id.wrapping_sub(ps as u32) as i32) >= 0 {
-                if !f.key {
-                    stats.record_drop_decode(1);
-                    input.request_keyframe_throttled();
-                    continue;
-                }
-                match Decoder::new(hevc) {
-                    Ok(d) => {
-                        set_decoder_status(&shared, &d, hevc);
-                        decoder = d;
-                    }
-                    Err(e) => {
-                        *shared.end.lock().unwrap() = Some(format!(
-                            "无法打开 {} 解码器：{e:#}",
-                            if hevc { "HEVC" } else { "H.264" }
-                        ));
-                        return;
-                    }
-                }
-                last_id = None;
-                skip_until_key = false;
                 let w = (ps >> 48) as u32;
                 let h = ((ps >> 32) & 0xFFFF) as u32;
-                if w > 0 && h > 0 {
-                    shared
-                        .stream_size
-                        .store(((w as u64) << 32) | h as u64, Relaxed);
+                let cur = shared.stream_size.load(Relaxed);
+                let same_size = (cur >> 32) as u32 == w && (cur & 0xFFFF_FFFF) as u32 == h;
+                let already_past = last_id.is_some_and(|l| (l.wrapping_sub(ps as u32) as i32) >= 0);
+                if same_size && already_past {
+                    // The control message arrived after the first frames of this very stream
+                    // (the viewer already decoded the announced keyframe); recreating the
+                    // decoder would drop P-frames until the next requested keyframe.
+                    if std::env::var_os("UULAN_STATS_LOG").is_some() {
+                        eprintln!(
+                            "decode: ignoring late same-size stream resize ({}x{} from frame {})",
+                            w, h, ps as u32
+                        );
+                    }
+                    let _ = stats.pending_size.compare_exchange(ps, 0, Relaxed, Relaxed);
+                } else {
+                    if !f.key {
+                        stats.record_drop_decode(1);
+                        input.request_keyframe_throttled();
+                        continue;
+                    }
+                    match Decoder::new(hevc) {
+                        Ok(d) => {
+                            set_decoder_status(&shared, &d, hevc);
+                            decoder = d;
+                        }
+                        Err(e) => {
+                            *shared.end.lock().unwrap() = Some(format!(
+                                "无法打开 {} 解码器：{e:#}",
+                                if hevc { "HEVC" } else { "H.264" }
+                            ));
+                            return;
+                        }
+                    }
+                    last_id = None;
+                    skip_until_key = false;
+                    if w > 0 && h > 0 {
+                        shared
+                            .stream_size
+                            .store(((w as u64) << 32) | h as u64, Relaxed);
+                    }
+                    let _ = stats.pending_size.compare_exchange(ps, 0, Relaxed, Relaxed);
                 }
-                let _ = stats.pending_size.compare_exchange(ps, 0, Relaxed, Relaxed);
             }
             if skip_until_key {
                 if !f.key {
@@ -428,7 +579,7 @@ fn decode_loop(
                     *newest_cpu.borrow_mut() = Some(Decoded {
                         w,
                         h,
-                        bgra: bgra.to_vec(),
+                        bgra: BgraFrame::from_vec(bgra.to_vec()),
                         capture_us: cap_for(pts),
                     });
                 },
@@ -485,6 +636,7 @@ pub fn spawn_events(
         .spawn(move || {
             while !shared.stop.load(Relaxed) {
                 match events.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Event::SecondScreen(_)) => {}
                     Ok(Event::Clipboard(t)) => {
                         if clipboard {
                             let mut q = shared.clipboard_in.lock().unwrap();

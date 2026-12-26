@@ -58,7 +58,7 @@ impl LinuxVideo {
         let overlay_cursor = spec.cursor_in_video;
         let plan = |hevc: bool| {
             let base = stream::base_size(native, spec.req, hevc, false);
-            let size = stream::window_size(native, base, spec.viewport, 0);
+            let size = stream::window_size(base, spec.viewport, 0);
             (base, size)
         };
         let (hevc, base, size) = if spec.hevc && hevc_ok {

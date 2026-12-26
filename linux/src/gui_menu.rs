@@ -23,6 +23,9 @@ fn icon_name(icon: Icon) -> &'static str {
         Icon::Fullscreen => "view-fullscreen-symbolic",
         Icon::ExitFullscreen => "view-restore-symbolic",
         Icon::Minimize => "window-minimize-symbolic",
+        Icon::Place => "video-display-symbolic",
+        Icon::Input => "input-mouse-symbolic",
+        Icon::TextSize => "font-x-generic-symbolic",
         Icon::Disconnect => "system-shutdown-symbolic",
     }
 }

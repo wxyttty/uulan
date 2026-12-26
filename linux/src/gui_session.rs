@@ -197,6 +197,7 @@ fn tool_icon(tool: Tool, exit_fullscreen: bool) -> &'static str {
             }
         }
         Tool::Center => "emblem-system-symbolic",
+        Tool::Place => "video-display-symbolic",
     }
 }
 
@@ -871,6 +872,7 @@ impl Inner {
             game: self.game.get(),
             privacy: *self.privacy.borrow(),
             transfers: self.transfers.borrow().is_active(),
+            as_screen: None,
         }
     }
 
@@ -925,6 +927,7 @@ impl Inner {
             MenuKind::Security => "安全",
             MenuKind::Devices => "外设",
             MenuKind::Tools => "工具",
+            MenuKind::Place => "位置",
         };
         let entries = self.menu_entries(kind);
         let weak = self.weak_self.borrow().clone();
@@ -2213,6 +2216,27 @@ impl Inner {
         if self.last_stats_at.get().elapsed() >= Duration::from_secs(1) {
             self.last_stats_at.set(Instant::now());
             let snap = self.stats.take();
+            if std::env::var_os("UULAN_STATS_LOG").is_some() {
+                eprintln!(
+                    "stats: fps={} frames={} bytes={} target={}kbps/{}fps queue={:.1}ms decode={:.1}ms present={:.1}ms latency={:.1}ms max={:.1}ms rtt={:.1}ms net={:.1}ms loss={:.1}% drop={} kfreq={} nack={}",
+                    snap.rendered,
+                    snap.frames,
+                    snap.bytes,
+                    snap.target_kbps,
+                    snap.target_fps,
+                    snap.queue_avg_ms,
+                    snap.decode_avg_ms,
+                    snap.present_avg_ms,
+                    snap.latency_avg_ms,
+                    snap.latency_max_ms,
+                    snap.rtt_ms,
+                    snap.net_avg_ms,
+                    snap.loss,
+                    snap.dropped,
+                    snap.keyframe_requests,
+                    snap.nacks,
+                );
+            }
             self.update_stats(&snap);
             self.update_stats_panel();
         }

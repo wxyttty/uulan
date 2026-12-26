@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uulan_core::config::{self, Config};
 use uulan_core::proto::{self, OS_WINDOWS};
+use uulan_core::second_screen::{Peer, Side};
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
 use uulan_ui::{Diagnostics, HostBackend, Platform};
 
@@ -80,6 +81,7 @@ pub fn run(initial: Option<InitialConnect>) -> anyhow::Result<()> {
             size_override: None,
             bitrate_override: None,
             screen: None,
+            second_screen: None,
         }
     });
     let platform = Platform {
@@ -121,10 +123,7 @@ struct ChildInfo {
     error: Option<String>,
 }
 
-fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
-    // Linux now composes region updates; old configs saved by the previous GTK launcher had
-    // them forced off because that viewer could not.
-    req.settings.regions = true;
+fn run_session(req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => {
@@ -368,7 +367,7 @@ impl HostBackend for LinuxHostBackend {
         &self,
         port: u16,
         password: &str,
-        on_status: Box<dyn Fn(Option<String>) + Send + Sync>,
+        on_status: Box<dyn Fn(Option<Peer>) + Send + Sync>,
     ) -> anyhow::Result<()> {
         {
             let mut st = self.state.lock().unwrap();
@@ -415,4 +414,6 @@ impl HostBackend for LinuxHostBackend {
     fn has_web(&self) -> bool {
         true
     }
+
+    fn move_second_screen(&self, _side: Side) {}
 }

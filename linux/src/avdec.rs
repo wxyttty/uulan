@@ -64,6 +64,134 @@ extern "C" {
         pts: *mut i64,
     ) -> c_int;
     fn uulan_dmabuf_free(f: *mut UulanDmabuf);
+    fn uulan_nv12_to_bgra(
+        y: *const u8,
+        ys: c_int,
+        uv: *const u8,
+        uvs: c_int,
+        w: c_int,
+        h: c_int,
+        packed: c_int,
+        dst: *mut u8,
+        dst_stride: c_int,
+    ) -> c_int;
+}
+
+/// Calls the C converter directly (no Rust-side slicing) for one worker slice.
+unsafe fn convert_worker_slice(
+    y: *const u8,
+    ys: c_int,
+    uv: *const u8,
+    uvs: c_int,
+    w: c_int,
+    h: c_int,
+    dst: *mut u8,
+    stride: c_int,
+) -> bool {
+    uulan_nv12_to_bgra(y, ys, uv, uvs, w, h, 0, dst, stride) == 0
+}
+
+/// Converts an NV12 picture (or the packed 4:4:4 atlas layout) into BGRA with libswscale.
+/// Returns false when the buffer is too small, the geometry is invalid, or swscale refuses it.
+pub fn nv12_to_bgra(
+    y: &[u8],
+    ys: usize,
+    uv: &[u8],
+    uvs: usize,
+    w: u32,
+    h: u32,
+    packed: bool,
+    dst: &mut [u8],
+) -> bool {
+    // Both layouts are 4:2:0-shaped on the wire (a packed 4:4:4 picture is h rows tall, with
+    // Y in the top half and Cr in the bottom half of the Y plane); odd heights would make
+    // swscale read a chroma row beyond the buffer.
+    if w == 0 || h == 0 || h % 2 != 0 || ys < w as usize || uvs < w as usize {
+        return false;
+    }
+    let (w_us, h_us) = (w as usize, h as usize);
+    let room = if packed { h_us / 2 } else { h_us };
+    let Some(stride) = w_us.checked_mul(4) else {
+        return false;
+    };
+    let Some(need) = w_us.checked_mul(room).and_then(|v| v.checked_mul(4)) else {
+        return false;
+    };
+    let Some(y_need) = h_us.checked_mul(ys) else {
+        return false;
+    };
+    let uv_rows = if packed { room } else { h_us / 2 };
+    let Some(uv_need) = uv_rows.checked_mul(uvs) else {
+        return false;
+    };
+    if dst.len() < need || y.len() < y_need || uv.len() < uv_need {
+        return false;
+    }
+    let (Ok(wc), Ok(hc), Ok(ysc), Ok(uvsc), Ok(stridec)) = (
+        c_int::try_from(w),
+        c_int::try_from(h),
+        c_int::try_from(ys),
+        c_int::try_from(uvs),
+        c_int::try_from(stride),
+    ) else {
+        return false;
+    };
+    // Large full-frame NV12 conversions dominate CPU decode time; libswscale works on one
+    // thread, so split the picture into even-height slices with a context per slice. Each
+    // worker has its own thread-local SwsContext in the C shim; the output rows are disjoint.
+    let threads = if !packed && h >= 512 && w >= 768 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(4)
+    } else {
+        1
+    };
+    if threads > 1 {
+        let stride = stride as usize;
+        let rows_each = ((h as usize / threads) / 2 * 2).max(2);
+        let dst = &mut dst[..need];
+        let done = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (i, chunk) in dst.chunks_mut(rows_each * stride).enumerate() {
+                let y0 = i * rows_each;
+                let rows = chunk.len() / stride;
+                if rows == 0 || rows % 2 != 0 {
+                    continue;
+                }
+                let y_slice = &y[y0 * ys..(y0 + rows) * ys];
+                let uv_slice = &uv[(y0 / 2) * uvs..((y0 + rows) / 2) * uvs];
+                let rows_c = rows as c_int;
+                handles.push(scope.spawn(move || unsafe {
+                    convert_worker_slice(
+                        y_slice.as_ptr(),
+                        ysc,
+                        uv_slice.as_ptr(),
+                        uvsc,
+                        wc,
+                        rows_c,
+                        chunk.as_mut_ptr(),
+                        stridec,
+                    )
+                }));
+            }
+            handles.into_iter().all(|h| h.join().unwrap_or(false))
+        });
+        return done;
+    }
+    unsafe {
+        uulan_nv12_to_bgra(
+            y.as_ptr(),
+            ysc,
+            uv.as_ptr(),
+            uvsc,
+            wc,
+            hc,
+            packed as c_int,
+            dst.as_mut_ptr(),
+            stridec,
+        ) == 0
+    }
 }
 
 /// Releases a raw dmabuf frame and its dup'ed fds (used by the GTK dmabuf texture callback).
@@ -372,5 +500,105 @@ impl Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         unsafe { avdec_free(self.raw) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nv12_to_bgra;
+
+    #[test]
+    fn packed_conversion_rejects_truncated_planes_and_bad_geometry() {
+        let (w, h, ys, uvs) = (4u32, 4u32, 4usize, 4usize);
+        let mut dst = vec![0u8; (w * (h / 2) * 4) as usize];
+        let y = vec![126u8; (h as usize) * ys];
+        let uv = vec![128u8; (h as usize / 2) * uvs];
+
+        // Old check accepted only the top Y half; C also reads Cr from the bottom half.
+        assert!(!nv12_to_bgra(&y[..8], ys, &uv, uvs, w, h, true, &mut dst));
+        assert!(!nv12_to_bgra(
+            &y,
+            ys,
+            &uv[..uv.len() - 1],
+            uvs,
+            w,
+            h,
+            true,
+            &mut dst
+        ));
+        assert!(nv12_to_bgra(&y, ys, &uv, uvs, w, h, true, &mut dst));
+
+        // Strides must cover a row, and packed heights must be even.
+        assert!(!nv12_to_bgra(&y, 3, &uv, uvs, w, h, true, &mut dst));
+        assert!(!nv12_to_bgra(&y, ys, &uv, 3, w, h, true, &mut dst));
+        assert!(!nv12_to_bgra(&y, ys, &uv, uvs, w, 3, true, &mut dst));
+        let short = dst.len() - 1;
+        assert!(!nv12_to_bgra(
+            &y,
+            ys,
+            &uv,
+            uvs,
+            w,
+            h,
+            true,
+            &mut dst[..short]
+        ));
+
+        // Values that do not fit the C ABI/overflowing sizes are rejected before FFI.
+        assert!(!nv12_to_bgra(
+            &y,
+            usize::MAX,
+            &uv,
+            uvs,
+            w,
+            h,
+            true,
+            &mut dst
+        ));
+        assert!(!nv12_to_bgra(&y, ys, &uv, uvs, u32::MAX, 2, true, &mut dst));
+    }
+
+    #[test]
+    fn parallel_large_conversion_keeps_rows_aligned() {
+        let (w, h) = (800u32, 512u32);
+        let (ys, uvs) = (w as usize, w as usize);
+        let mut y = vec![126u8; ys * h as usize];
+        for row in &mut y[ys * 256..] {
+            *row = 200;
+        }
+        let uv = vec![128u8; uvs * (h as usize / 2)];
+        let mut dst = vec![0u8; w as usize * h as usize * 4];
+        assert!(nv12_to_bgra(&y, ys, &uv, uvs, w, h, false, &mut dst));
+        for row in 0..h as usize {
+            let expected = if row < 256 { 128 } else { 214 };
+            for px in dst[row * w as usize * 4..(row + 1) * w as usize * 4].chunks_exact(4) {
+                assert_eq!(px[3], 255);
+                assert!(
+                    (px[0] as i32 - expected).abs() <= 4
+                        && (px[1] as i32 - expected).abs() <= 4
+                        && (px[2] as i32 - expected).abs() <= 4,
+                    "row {row}: {px:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packed_conversion_maps_gray_bgra() {
+        let (w, h, ys, uvs) = (4u32, 4u32, 4usize, 4usize);
+        let mut y = vec![126u8; (h as usize) * ys];
+        for b in &mut y[(h as usize / 2) * ys..] {
+            *b = 128; // Cr plane packed into the lower half of Y
+        }
+        let uv = vec![128u8; (h as usize / 2) * uvs];
+        let mut dst = vec![0u8; (w * (h / 2) * 4) as usize];
+        assert!(nv12_to_bgra(&y, ys, &uv, uvs, w, h, true, &mut dst));
+        for px in dst.chunks_exact(4) {
+            assert_eq!(px[3], 255);
+            assert!(
+                px[..3].iter().all(|c| (*c as i32 - 128).abs() <= 2),
+                "{px:?}"
+            );
+        }
     }
 }

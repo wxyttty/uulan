@@ -82,10 +82,12 @@ uulan-linux --session-window ...                     # 内部：GPUI 主窗口�
 因此主窗口可以同时控制多台电脑，每台一个会话窗口；会话子进程通过 stdout 的
 `@@UULAN@@{json}` 事件把连接状态/主机信息回传给主窗口。
 
-局部更新（UHR2/UHR3）在 Linux 查看端**默认开启**：旧版 GTK 主窗口保存的 `settings.regions=false`
-在 Linux 会话里会被强制改为 `true`，共享设置页没有单独的关闭开关。会话内修改设置（包括画质、切屏、游戏模式和全屏重连）
+局部更新（UHR2/UHR3）在 Linux 查看端**默认开启**（新配置 `settings.regions=true`），并遵循已保存的设置：
+会话内「画质 ▸ 局部更新（4K 高帧率）」可随时开关，关闭后按整帧 HEVC 4:4:4 + VAAPI/dmabuf 零拷贝显示
+（与 Android 的整帧路径一致，适合高帧率/原画场景；Wi‑Fi 带宽可能明显高于局部更新）。旧版 GTK 主窗口保存的
+`regions=false` 不再被强制改写：需要局部更新时在会话内「画质 ▸ 局部更新（4K 高帧率）」手动打开（共享主窗口设置页没有单独的局部更新开关）。会话内修改设置（包括画质、切屏、游戏模式和全屏重连）
 通过 `settings_saved` IPC 把 before/after 回传 GPUI 主窗口，双方都用 `Settings::apply_changes` 按单会话差异合并，
-多会话并发时不会互相覆盖设置；重连路径保留 `regions` 请求，不再退回整帧。
+多会话并发时不会互相覆盖设置；重连路径保留 `regions` 选择。
 
 ## 会话窗口
 
@@ -192,8 +194,8 @@ uulan-linux --session-window ...                     # 内部：GPUI 主窗口�
 | 剪贴板文本/图片/文件双向、旧版粘贴回退 | 见上（文件采用立即拉取） |
 | 隐私屏/熄屏/超级屏/隐私屏图片 | 查看端协议与状态机完整实现；被控端实现隐私屏盖层（layer-shell + niri `block-out-from "screen-capture" kind="hide"` 规则）、熄屏（`niri msg action power-off-monitors`）和盖层图片；超级屏/虚拟显示器仍未实现 |
 | 被控端：采集/VAAPI H.264/HEVC/自动回退/4:4:4 协商/输入/声音/剪贴板/文件/网页端/虚拟输入 | 实现并验证 |
-| 查看端硬件解码 | VAAPI 解码 + DRM PRIME NV12 零拷贝 `GdkDmabufTexture`；失败/不支持时自动软件解码 |
-| 查看端局部更新（UHR2/UHR3） | `linux/src/regions.rs`：CPU BGRA 画布合成 moves/atlas/masked/inline，按图集尺寸维护最近 8 个/活跃 3 个解码器，支持 4:2:0 与 packed 4:4:4（`avdec` 新增 NV12 原始输出）；`COMPOSES_REGIONS` 包含 Linux，Linux 会话默认请求 `regions` |
+| 查看端硬件解码 | VAAPI 解码；整帧模式以 DRM PRIME NV12 零拷贝 `GdkDmabufTexture` 显示，失败/不支持时自动软件解码；局部更新模式普通画面经 libswscale 转为 BGRA 合成，连续整帧自动改走 VAAPI/dmabuf 零拷贝 |
+| 查看端局部更新（UHR2/UHR3） | `linux/src/regions.rs`：CPU BGRA 画布合成 moves/atlas/masked/inline（libswscale C shim，支持 4:2:0 与 packed 4:4:4；大帧 4 路并行转换，Arc 共享画布 + 最多 3 个暖缓冲避免每帧分配/缺页），按图集尺寸维护最近 8 个/活跃 3 个解码器；连续 6 个整帧自动切换 VAAPI/dmabuf 零拷贝，回到区域包时请求整帧关键帧重建画布；`COMPOSES_REGIONS` 包含 Linux，`settings.regions` 按用户设置生效 |
 | 延迟优化 | 被控端捕获与编码分线程：screencopy 连续请求并始终只保留最新帧，编码器按目标帧率取不超过 2 ms 的新帧，不再为 vblank 相位/编码超时多等一个刷新周期；编码 VBV 缩短到 2 帧；同尺寸缩放用 SWS_POINT；查看端 VAAPI+DRM PRIME 零拷贝解码；统计延迟为“采集→已提交本地显示队列” |
 
 在 CachyOS + niri (Wayland) 上**无法按原版实现或被有意省略**的，及原因：
@@ -262,7 +264,7 @@ linux/
 
 ## 验证记录（本机 niri + Intel 核显）
 
-- `cargo fmt --check`、`cargo test`（Linux 16 项全部通过）：含键码/滚动/坐标/帧边界、`mac_super_is_raw_command_under_default_map`，以及 `regions` 的 7 项测试（BT.709 转换、BGRA 移动、4:2:0/packed 4:4:4 采样、inline 包贴图、真实 H.264 全帧+atlas 解码、packed 4:4:4 atlas 解码）。
+- `cargo fmt --check`、`cargo test`（Linux 22 项全部通过）：含键码/滚动/坐标/帧边界、`mac_super_is_raw_command_under_default_map`，以及 `regions` 的 10 项测试（BT.709 转换、BGRA 移动、4:2:0/packed 4:4:4 采样、inline 包贴图、真实 H.264 全帧+atlas 解码、packed 4:4:4 atlas 解码、整帧解码失败后清空画布基 id、暖缓冲复用时已显示快照不被改写、整帧直通 dmabuf/CPU 回退的画布状态）；`avdec` 测试覆盖 packed 转换的截断平面/非法步长/越界参数拒绝，以及大帧多片并行转换的行对齐。
   - 编码器在 Rust 与 C 两侧都校验源宽高/stride/缓冲长度；短帧、stride 过小、尺寸溢出、显示器模式缩小后交给旧编码器的帧
     都被拒绝，不再进入 `sws_scale` 越界读；`Encoder` 返回当前源尺寸，`Capture::next_frame` 的 SHM 尺寸也做溢出/stride 校验。
   - 被控端捕获尺寸变化时按实际捕获尺寸重建编码器；VAAPI 可用时测试还会真实打开编码器验证短帧/缩帧被拒绝。
@@ -295,6 +297,16 @@ linux/
 - 键位回归（隔离 `HOME`）：默认物理键位下注入 Ctrl+C，出站 T_KEY 为 `0x001d`/`0x002e`（Control+C），不是 `0xE05B`/Command+C；Win+Tab 仍走 `0xE05B`+Tab（Command+Tab）。旧的 Ctrl↔Command 映射可通过显式按键映射设置启用。
 - 统计面板回归：session 子进程以 `.settings` JSON（`show_stats=true, fullscreen=true`）启动并确认面板可见，全屏运行 16 s 两次抓屏宽度一致、未越出窗口（修复了 GTK `measure()` 把 16px margin 回灌进 `set_size_request()` 导致的每秒增宽）。
 - 局部更新（真实 Mac 主机，HEVC，隔离 `HOME`，release 构建）：会话日志进入 `decode: HEVC using region compositor (4:2:0)`，并实际收到并合成 `atlas`、`inline`、`masked` 区域包；GTK 会话状态栏显示 `1280×720 HEVC · 45 fps · 延迟 12 ms · 9.2 Mbit/s`，画面正确显示 Mac 桌面（对比旧全帧整帧流为 63 Mbit/s）；主窗口同时显示共享 GPUI 的「正在控制」状态和断开按钮。moves 包与 packed 4:4:4 由单元测试覆盖。
+- 区域更新性能优化（真实 Mac 主机 5120×2880 显示、全屏会话输出 2560×1440，HEVC 4:4:4 区域合成器，release 构建，隔离 `HOME`）：
+  - 根因：区域包是增量更新，旧解码循环在落后时丢弃非关键帧并请求完整关键帧，造成关键帧风暴、高延迟与高带宽；合成器逐像素做 YUV→BGRA；每帧整幅克隆/零填 14.7 MB 画布；单线程 swscale；首次连接固定按 1280×720 开流，整屏后首帧模糊。
+  - 修复：`decode_loop_regions` 不再丢弃区域增量包，仅保留真正的解码错误后等关键帧恢复；C 侧 `uulan_nv12_to_bgra`（libswscale，BT.709 limited→BGRA full，进程内复用的 `SwsContext` 上下文池，支持 NV12 4:2:0 与 packed 4:4:4），大帧拆 4 片并行转换；atlas/masked/inline 改为 BGRA 行 memcpy；`BgraFrame` Arc 共享画布，整帧用无零填写入并复用上一帧缓冲；全屏首帧用 GDK 报告的显示器物理尺寸上报 viewport（多屏不同尺寸时窗口映射后按实际窗口大小更新）。
+  - 实测（锁屏动态壁纸动画，12–13 s）：`2560×1440 HEVC 4:4:4`，`decode: region decoder VAAPI hardware`，约 `40–45 fps`，`26–31 Mbit/s`，平均解码 `5.2–5.7 ms`、排队约 `1 ms`、采集→提交显示平均 `21–22 ms`、网络 `3–3.5 ms`、`0%` 丢包、`0` 丢帧/关键帧请求；偶发 Wi‑Fi 丢包突发由 NACK 恢复。统计浮层稳定在右下角且不超出窗口，画面正确显示 Mac 锁屏。
+- 帧率/延迟接近 Android（真实 Mac 主机，release 构建，隔离 `HOME`；DP‑3 临时切到 120 Hz：`niri msg output DP-3 mode "2560x1440@119.998"`，eDP‑1 原生 240 Hz）：
+  - 先确认上限：DP‑3 在原配置里是 `2560×1440@59.951`，60 Hz 输出下查看端最多呈现 60 fps；要看到 75 fps 以上，输出必须 ≥ 75 Hz（建议 120 Hz），并在设置里把请求帧率设为 90/120（用户配置为 60 时主机最高只发 60 fps）。
+  - 新的查看端改动：整帧 HEVC 硬解不再用 `oldest_age > 2×间隔 || batch > 6` 主动丢 P 帧/请求关键帧，而是像 Android `VideoDecoder` 一样顺序送入硬件解码器，交由队列/解码遥测让主机自适应；迟到的同尺寸 `T_STREAM_SIZE` 通知不再重建解码器（修复首秒丢 41 帧/2 次关键帧请求/43 ms 延迟）；`regions` 模式画布增加 3 个暖缓冲复用；连续 6 个整帧切 VAAPI/dmabuf 零拷贝，回区域包时请求整帧关键帧重建画布。
+  - 区域更新 + 原生 Wayland 高频率指针移动（`settings.fps=120, regions=true, chroma_444=true`，12 s）：`fps=77–113`（多数秒 84–110，`frames` 与 `fps` 基本相等，渲染没有积压），解码 `1.0–1.4 ms`，排队 `0–0.1 ms`，采集→提交 `8–10 ms`，RTT `2.5–3.3 ms`，`drop=0 kfreq=0`，偶发 Wi‑Fi 丢包 `0.4–2.3%` 由 NACK 恢复；首秒启动突发有 `queue=9.7 ms decode=3.5 ms latency=23 ms`。
+  - 整帧 4:4:4（`settings.fps=120, quality=Ultra, chroma_444=true, regions=false`）+ 指针移动（12 s）：首秒 `113/113`（修复前为 `frames=62 drop=41 kfreq=2 latency=43.5 ms`），后续秒 `99/120/73`，解码 `2.3–2.7 ms`（达到 Android 2–4 ms），排队 `0–0.8 ms`，端到端 `17–21 ms`（其中 `net=14–17 ms` 是主机采集/编码+网络，查看端已只占约 2–3 ms），`drop=0 kfreq=0`；指针停止后主机回到静态 2 fps 保活帧。对照 Android：4:4:4 预设 `crisp_444` 是 **90 fps · Original · HEVC 4:4:4 · 整帧**（Android 没有区域合成器）；Linux 对应路径即关闭「局部更新」；在 2560×1440 上 `Ultra/120` 比 `Original/90` 更容易保持高帧率（后者在 Mac 静态锁屏期间首秒只到约 30 fps，原因未完全定位，可能是 1440p 4:4:4 原画档编码更慢），且 `Original` 目标码率上限 400 Mbit/s 可能压满 Wi‑Fi，建议先用 `Ultra + 90/120 + 4:4:4` 或保留局部更新。
+  - 限制/未完成：Mac 锁屏在长时间无人操作后停止动态壁纸并进入静态/息屏状态（两种模式都只收到 2 fps、842 B/s 或 ~45 KB/帧的保活帧；指针移动仅产生 1–2 KB/帧的光标/区域小更新），因此本轮无法在**真实动态壁纸全屏动画**下重测区域模式旧基线 `40–45 fps / 5.2–5.7 ms decode / 21–22 ms e2e` 的改善幅度；需要在 Mac 解锁/唤醒有动态内容时再跑一次（区域模式应因暖缓冲+整帧 dmabuf 直通明显降低解码和排队）。此外端到端大头的 `net=14–17 ms` 在主机侧，查看端无法再降；当前显示器 DP‑3 的 120 Hz 是运行时临时设置，重启 niri 后恢复 60 Hz，需要写进 `~/.config/niri/config.kdl` 才能持久。
 - 顾问复核：分别对 CachyOS/niri 能力与快捷键/硬解/延迟、以及 GTK UI 与原版布局/主题/光标做了独立审核；
   本版据此修正了快捷键捕获、VAAPI dmabuf 解码、菜单键盘导航、主题色板/侧栏/字号/主按钮/状态栏、
   光标事件与游戏模式退出，并在此基础上把主窗口迁移到共享 GPUI、补齐了区域更新合成器。

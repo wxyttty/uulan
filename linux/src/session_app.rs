@@ -97,13 +97,12 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let game = args.iter().any(|a| a == "--game");
 
     // Settings arrive as one JSON document on stdin (the parent's in-memory settings).
-    let mut settings: Settings = {
+    let settings: Settings = {
         use std::io::Read;
         let mut s = String::new();
         std::io::stdin().read_to_string(&mut s).ok();
         serde_json::from_str(&s).unwrap_or_else(|_| Config::load().settings)
     };
-    settings.regions = true;
     let req = SessionRequest {
         addr,
         port,
@@ -116,6 +115,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         size_override,
         bitrate_override,
         screen,
+        second_screen: None,
     };
 
     let app = gtk::Application::builder()
@@ -158,19 +158,40 @@ fn show_splash(app: &gtk::Application, addr: &str, port: u16) -> gtk::Applicatio
     win
 }
 
+fn initial_viewport(fullscreen: bool) -> (u16, u16) {
+    if fullscreen {
+        if let Some(display) = gtk::gdk::Display::default() {
+            let monitors = display.monitors();
+            if let Some(monitor) = monitors.item(0).and_downcast::<gtk::gdk::Monitor>() {
+                let geometry = monitor.geometry();
+                let scale = monitor.scale_factor().max(1);
+                let w = geometry.width().saturating_mul(scale);
+                let h = geometry.height().saturating_mul(scale);
+                if let (Ok(w), Ok(h)) = (u16::try_from(w), u16::try_from(h)) {
+                    if w > 0 && h > 0 {
+                        return (w, h);
+                    }
+                }
+            }
+        }
+    }
+    (1280, 720)
+}
+
 fn start_connect(st: &Rc<State>, req: SessionRequest, remember: bool, game: bool) {
     if st.connecting.replace(true) {
         return;
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let r = req.clone();
+    let viewport = initial_viewport(r.settings.fullscreen);
     thread::Builder::new()
         .name("connect".into())
         .spawn(move || {
             let mut r = r;
             r.resolve_native();
             let mut params = r.params(game);
-            params.viewport = Some((1280, 720));
+            params.viewport = Some(viewport);
             let res = uulan_core::net::connect(&r.addr, r.port, &params)
                 .map(|c| (r, c))
                 .map_err(|e| format!("{e:#}"));

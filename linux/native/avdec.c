@@ -10,6 +10,8 @@
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
 #include <libswscale/swscale.h>
+#include <limits.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -489,4 +491,127 @@ int avdec_feed_nv12(AvDec *d, const uint8_t *pkt, int len, int64_t pts, AvDecNv1
         return -3;
     }
     return -1;
+}
+
+/* NV12 (or packed 4:4:4 atlas layout) -> BGRA via libswscale. Contexts are reused from a
+   process-wide pool: region conversions run on scoped worker threads, and keeping the
+   swscale contexts in the pool avoids both per-frame allocations and leaked thread-locals.
+   Each acquired context is used by one thread at a time; sws_scale is safe on distinct
+   contexts concurrently. */
+#define CONV_CACHE 8
+struct ConvSlot {
+    int w, h, packed, busy;
+    struct SwsContext *ctx;
+    unsigned long used;
+};
+static pthread_mutex_t g_conv_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct ConvSlot g_conv[CONV_CACHE];
+static unsigned long g_conv_clock;
+
+static struct SwsContext *conv_create(int w, int h, int packed) {
+    enum AVPixelFormat sf = packed ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_NV12;
+    struct SwsContext *ctx = sws_getContext(w, h, sf, w, h, AV_PIX_FMT_BGRA,
+                                            SWS_POINT, NULL, NULL, NULL);
+    if (!ctx) return NULL;
+    sws_setColorspaceDetails(ctx,
+                             sws_getCoefficients(SWS_CS_ITU709), 0,
+                             sws_getCoefficients(SWS_CS_ITU709), 1,
+                             0, 1 << 16, 1 << 16);
+    return ctx;
+}
+
+static struct SwsContext *conv_acquire(int w, int h, int packed, int *slot_out) {
+    struct SwsContext *old = NULL;
+    int idx = -1;
+    *slot_out = -1;
+    pthread_mutex_lock(&g_conv_mu);
+    for (int i = 0; i < CONV_CACHE; i++) {
+        if (g_conv[i].ctx && !g_conv[i].busy && g_conv[i].w == w && g_conv[i].h == h &&
+            g_conv[i].packed == packed) {
+            g_conv[i].busy = 1;
+            g_conv[i].used = ++g_conv_clock;
+            struct SwsContext *ctx = g_conv[i].ctx;
+            pthread_mutex_unlock(&g_conv_mu);
+            *slot_out = i;
+            return ctx;
+        }
+    }
+    for (int i = 0; i < CONV_CACHE; i++) {
+        if (!g_conv[i].ctx && !g_conv[i].busy) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        unsigned long oldest = ~0UL;
+        for (int i = 0; i < CONV_CACHE; i++) {
+            if (g_conv[i].ctx && !g_conv[i].busy && g_conv[i].used < oldest) {
+                oldest = g_conv[i].used;
+                idx = i;
+            }
+        }
+        if (idx >= 0) {
+            old = g_conv[idx].ctx;
+            g_conv[idx].ctx = NULL;
+        }
+    }
+    if (idx >= 0) {
+        g_conv[idx].busy = 1;
+        g_conv[idx].w = w;
+        g_conv[idx].h = h;
+        g_conv[idx].packed = packed;
+        g_conv[idx].used = ++g_conv_clock;
+    }
+    pthread_mutex_unlock(&g_conv_mu);
+    if (old) sws_freeContext(old);
+    struct SwsContext *ctx = conv_create(w, h, packed);
+    if (!ctx) {
+        if (idx >= 0) {
+            pthread_mutex_lock(&g_conv_mu);
+            g_conv[idx].busy = 0;
+            g_conv[idx].ctx = NULL;
+            pthread_mutex_unlock(&g_conv_mu);
+        }
+        return NULL;
+    }
+    if (idx < 0) return ctx; /* pool exhausted: ephemeral context, freed on release */
+    pthread_mutex_lock(&g_conv_mu);
+    g_conv[idx].ctx = ctx;
+    pthread_mutex_unlock(&g_conv_mu);
+    *slot_out = idx;
+    return ctx;
+}
+
+static void conv_release(struct SwsContext *ctx, int slot) {
+    if (!ctx) return;
+    if (slot < 0) {
+        sws_freeContext(ctx);
+        return;
+    }
+    pthread_mutex_lock(&g_conv_mu);
+    g_conv[slot].ctx = ctx;
+    g_conv[slot].busy = 0;
+    pthread_mutex_unlock(&g_conv_mu);
+}
+
+int uulan_nv12_to_bgra(const uint8_t *y, int ys, const uint8_t *uv, int uvs,
+                       int w, int h, int packed, uint8_t *dst, int dst_stride) {
+    if (!y || !uv || !dst || w <= 0 || h <= 0 || w > INT_MAX / 4 || dst_stride < w * 4) return -1;
+    if ((h & 1) || ys < w || uvs < w) return -1;
+    int room = packed ? h / 2 : h;
+    if (room <= 0) return -1;
+    int slot = -1;
+    struct SwsContext *ctx = conv_acquire(w, room, packed, &slot);
+    if (!ctx) return -2;
+    const uint8_t *src[4] = { y, uv, NULL, NULL };
+    int slines[4] = { ys, uvs, 0, 0 };
+    if (packed) {
+        src[2] = y + (size_t)room * (size_t)ys;
+        slines[2] = ys;
+    }
+    uint8_t *dstp[4] = { dst, NULL, NULL, NULL };
+    int dlines[4] = { dst_stride, 0, 0, 0 };
+    int r = sws_scale(ctx, src, slines, 0, room, dstp, dlines);
+    conv_release(ctx, slot);
+    return r == room ? 0 : -3;
 }

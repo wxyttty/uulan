@@ -2,42 +2,20 @@
 //! Mac host's atlas, inline and masked packets (see `uulan_core::regions`).
 //!
 //! The host sends NV12 pictures (BT.709 studio range); 4:2:0 pictures and the packed-4:4:4
-//! atlas layout are both decoded into the same full-range BGRA canvas. Blocks are sampled
-//! directly from the source planes, so no chroma is blended across a patch boundary.
+//! atlas/inline layouts are converted to full-range BGRA by libswscale and patched with row copies.
 
-use crate::avdec::Decoder;
-use crate::gui_decode::Decoded;
+use crate::avdec::{Decoder, DmabufFrame};
+use crate::gui_decode::{BgraFrame, Decoded};
 use anyhow::{anyhow, bail, Result};
 use uulan_core::net::Frame;
 use uulan_core::regions::{self, Move, Route, Update};
 
 const MAX_TRACKS: usize = 8;
 const MAX_ACTIVE: usize = 3;
-
-struct Picture {
-    w: u32,
-    h: u32,
-    y: Vec<u8>,
-    uv: Vec<u8>,
-    ys: usize,
-    uvs: usize,
-}
-
-impl Picture {
-    #[inline]
-    fn y_at(&self, x: u32, y: u32) -> u8 {
-        self.y[y as usize * self.ys + x as usize]
-    }
-    #[inline]
-    fn uv_pair(&self, x: u32, y: u32) -> (u8, u8) {
-        let i = (y as usize >> 1) * self.uvs + (x as usize >> 1) * 2;
-        (self.uv[i], self.uv[i + 1])
-    }
-    #[inline]
-    fn packed_cb(&self, x: u32, y: u32) -> u8 {
-        self.uv[y as usize * self.uvs + x as usize]
-    }
-}
+/// Extra BGRA buffers kept warm between frames: the canvas currently shown to GTK cannot be
+/// mutated, so the next update copies into a previous (now released) buffer instead of
+/// allocating and faulting in 14 MiB every frame.
+const MAX_SPARES: usize = 3;
 
 struct Track {
     w: u16,
@@ -46,14 +24,23 @@ struct Track {
     ready: bool,
 }
 
+/// Result of decoding a whole picture: zero-copy dmabuf from VAAPI when possible, or the
+/// CPU-composited canvas picture (software decoder / dmabuf unavailable).
+pub enum PlainFast {
+    Cpu(Decoded),
+    Dmabuf(DmabufFrame),
+}
+
 pub struct Compositor {
     hevc: bool,
     chroma_444: bool,
     w: u32,
     h: u32,
-    canvas: Option<Vec<u8>>,
+    canvas: Option<BgraFrame>,
     canvas_id: Option<u32>,
+    spares: Vec<BgraFrame>,
     full: Decoder,
+    scratch: Vec<u8>,
     tracks: Vec<Track>,
     seen_route: [bool; 6],
 }
@@ -68,26 +55,137 @@ impl Compositor {
             h: size.1,
             canvas: None,
             canvas_id: None,
+            spares: Vec::new(),
             full,
+            scratch: Vec::new(),
             tracks: Vec::new(),
             seen_route: [false; 6],
         })
     }
 
+    /// True when every decoder this compositor has opened is using VAAPI.
+    pub fn is_hardware(&self) -> bool {
+        self.full.is_hw() && self.tracks.iter().all(|t| t.dec.is_hw())
+    }
+
     pub fn invalidate(&mut self) {
+        self.canvas = None;
         self.canvas_id = None;
+        self.spares.clear();
         for t in &mut self.tracks {
             t.ready = false;
         }
     }
 
+    /// Decodes a whole picture straight to a VAAPI dmabuf when hardware decoding is active.
+    /// The CPU canvas and atlas tracks are invalidated because they no longer match the latest
+    /// picture id. If the hardware decoder has fallen back to software, the picture is adopted
+    /// as the new CPU canvas and returned as [`PlainFast::Cpu`].
+    pub fn apply_plain_fast(&mut self, f: &Frame) -> Result<PlainFast> {
+        let mut cpu: Option<(Vec<u8>, u32, u32)> = None;
+        let mut dmabuf: Option<DmabufFrame> = None;
+        self.full.feed(
+            &f.data,
+            f.id as i64,
+            true,
+            &mut |bgra, w, h, _stride, _pts| {
+                cpu = Some((bgra.to_vec(), w, h));
+            },
+            &mut |mut df| {
+                df.capture_us = f.capture_us;
+                dmabuf = Some(df);
+            },
+        )?;
+        if let Some(df) = dmabuf {
+            self.invalidate();
+            return Ok(PlainFast::Dmabuf(df));
+        }
+        let Some((bgra, dw, dh)) = cpu else {
+            bail!("decoder produced no usable picture");
+        };
+        self.invalidate();
+        if (dw, dh) != (self.w, self.h) {
+            self.w = dw;
+            self.h = dh;
+        }
+        let bgra = BgraFrame::from_vec(bgra);
+        self.canvas = Some(bgra.clone());
+        self.canvas_id = Some(f.id);
+        Ok(PlainFast::Cpu(Decoded {
+            w: dw,
+            h: dh,
+            bgra,
+            capture_us: f.capture_us,
+        }))
+    }
+
+    fn stash_spare(&mut self, frame: BgraFrame) {
+        if self.spares.len() >= MAX_SPARES {
+            if let Some(i) = self.spares.iter().position(|b| !b.is_unique()) {
+                self.spares.swap_remove(i);
+            } else {
+                self.spares.remove(0);
+            }
+        }
+        self.spares.push(frame);
+    }
+
+    fn take_spare(&mut self, min_capacity: usize) -> Option<BgraFrame> {
+        let i = self
+            .spares
+            .iter()
+            .position(|b| b.is_unique() && b.capacity() >= min_capacity)
+            .or_else(|| self.spares.iter().position(|b| b.is_unique()))?;
+        Some(self.spares.swap_remove(i))
+    }
+
+    /// A buffer that can be written without touching a canvas GTK may still be displaying.
+    fn writable_canvas(&mut self, canvas: BgraFrame) -> BgraFrame {
+        if canvas.is_unique() {
+            return canvas;
+        }
+        let len = canvas.len();
+        let mut next = self
+            .take_spare(len)
+            .unwrap_or_else(|| BgraFrame::from_vec(Vec::new()));
+        {
+            let dst = next.make_mut();
+            dst.clear();
+            dst.extend_from_slice(&canvas);
+        }
+        self.stash_spare(canvas);
+        next
+    }
+
+    fn plain_canvas(&mut self) -> BgraFrame {
+        if let Some(canvas) = self.canvas.take() {
+            if canvas.is_unique() {
+                return canvas;
+            }
+            self.stash_spare(canvas);
+        }
+        self.take_spare(0)
+            .unwrap_or_else(|| BgraFrame::from_vec(Vec::new()))
+    }
+
     fn apply_plain(&mut self, f: &Frame) -> Result<Decoded> {
-        let pic = decode_nv12(&mut self.full, &f.data, f.id as i64)?;
-        if (pic.w, pic.h) != (self.w, self.h) {
-            self.w = pic.w;
-            self.h = pic.h;
+        // A whole picture replaces every byte, so reuse a released buffer instead of
+        // allocating and zeroing a fresh one.
+        let mut bgra = self.plain_canvas();
+        let decoded = decode_bgra(&mut self.full, &f.data, f.id as i64, false, bgra.make_mut());
+        let (dw, dh) = match decoded {
+            Ok(dims) => dims,
+            Err(e) => {
+                self.canvas_id = None;
+                return Err(e);
+            }
+        };
+        if (dw, dh) != (self.w, self.h) {
+            self.w = dw;
+            self.h = dh;
             self.canvas = None;
             self.canvas_id = None;
+            self.spares.clear();
             for t in &mut self.tracks {
                 t.ready = false;
             }
@@ -97,15 +195,11 @@ impl Compositor {
                 t.ready = false;
             }
         }
-        let mut bgra = vec![0u8; self.w as usize * self.h as usize * 4];
-        paste_rect(
-            &pic, 0, 0, 0, 0, self.w, self.h, &mut bgra, self.w, self.h, false,
-        )?;
         self.canvas = Some(bgra.clone());
         self.canvas_id = Some(f.id);
         Ok(Decoded {
-            w: self.w,
-            h: self.h,
+            w: dw,
+            h: dh,
             bgra,
             capture_us: f.capture_us,
         })
@@ -114,10 +208,11 @@ impl Compositor {
     fn apply_region(&mut self, f: &Frame) -> Result<Decoded> {
         let u = Update::decode(&f.data, (self.w, self.h), f.id)
             .ok_or_else(|| anyhow!("bad region packet {}", f.id))?;
-        let Some(old) = self.canvas.as_ref() else {
+        let Some(canvas) = self.canvas.take() else {
             bail!("region update before the first full picture");
         };
         if self.canvas_id != Some(u.base) {
+            self.canvas = Some(canvas);
             bail!(
                 "region base {} does not match canvas {}",
                 u.base,
@@ -141,91 +236,149 @@ impl Compositor {
             );
         }
         if plan.packed_444 && !self.chroma_444 {
+            self.canvas = Some(canvas);
             bail!("packed 4:4:4 atlas in a 4:2:0 session");
         }
-        let mut next = old.clone();
-        for m in &plan.moves {
-            copy_move(old, &mut next, self.w, self.h, m)?;
-        }
-        match plan.route {
-            Route::Moves => {}
-            Route::Inline => {
-                let (bytes, (pw, ph)) =
-                    regions::unpack_inline(u.data, self.w as u16, self.h as u16, plan.packed_444)
-                        .ok_or_else(|| anyhow!("invalid inline region picture"))?;
-                let pic = picture_from_flat(bytes, pw as u32, ph as u32)?;
-                paste_copies(
-                    &pic,
-                    &plan.copies,
-                    &mut next,
-                    self.w,
-                    self.h,
-                    plan.packed_444,
-                )?;
-            }
-            Route::Atlas => {
-                let dims = plan
-                    .dimensions(self.w as u16, self.h as u16)
-                    .ok_or_else(|| anyhow!("atlas without dimensions"))?;
-                let second_info = u
-                    .second
-                    .as_ref()
-                    .map(|s| (s.size, s.intra, s.data, s.first_copies));
-                let first_data = u.data;
-                let pic1 = self.decode_atlas(dims.0, dims.1, u.intra, first_data, f.id)?;
-                if let Some((size, intra, data, first_copies)) = second_info {
-                    let pic2 = self.decode_atlas(size.0, size.1, intra, data, f.id)?;
-                    paste_copies_slice(
-                        &pic1,
-                        &plan.copies[..first_copies],
-                        &mut next,
-                        self.w,
-                        self.h,
-                        plan.packed_444,
-                    )?;
-                    paste_copies(
-                        &pic2,
-                        &plan.copies[first_copies..],
-                        &mut next,
-                        self.w,
-                        self.h,
-                        plan.packed_444,
-                    )?;
-                } else {
-                    paste_copies(
-                        &pic1,
-                        &plan.copies,
-                        &mut next,
-                        self.w,
-                        self.h,
-                        plan.packed_444,
-                    )?;
+        let mut canvas = self.writable_canvas(canvas);
+        let res: Result<()> = (|| {
+            if !plan.moves.is_empty() {
+                let old = canvas.clone();
+                let dst = canvas.make_mut();
+                for m in &plan.moves {
+                    copy_move(&old, dst, self.w, self.h, m)?;
                 }
             }
-            Route::Masked => {
-                let pic = decode_nv12(&mut self.full, u.data, f.id as i64)?;
-                paste_copies(&pic, &plan.copies, &mut next, self.w, self.h, false)?;
+            let dst = canvas.make_mut();
+            match plan.route {
+                Route::Moves => {}
+                Route::Inline => {
+                    let (bytes, (pw, ph)) = regions::unpack_inline(
+                        u.data,
+                        self.w as u16,
+                        self.h as u16,
+                        plan.packed_444,
+                    )
+                    .ok_or_else(|| anyhow!("invalid inline region picture"))?;
+                    let (w, h) = (pw as u32, ph as u32);
+                    let room = if plan.packed_444 { h / 2 } else { h };
+                    let ylen = w as usize * h as usize;
+                    if bytes.len() != ylen + w as usize * (h as usize / 2) {
+                        bail!("invalid inline region picture size");
+                    }
+                    let mut out = std::mem::take(&mut self.scratch);
+                    out.resize(w as usize * room as usize * 4, 0);
+                    let ok = crate::avdec::nv12_to_bgra(
+                        &bytes[..ylen],
+                        w as usize,
+                        &bytes[ylen..],
+                        w as usize,
+                        w,
+                        h,
+                        plan.packed_444,
+                        &mut out,
+                    );
+                    let res = if ok {
+                        paste_bgra(&out, w, room, &plan.copies, dst, self.w, self.h)
+                    } else {
+                        Err(anyhow!("invalid inline region picture"))
+                    };
+                    self.scratch = out;
+                    res?;
+                }
+                Route::Atlas => {
+                    let dims = plan
+                        .dimensions(self.w as u16, self.h as u16)
+                        .ok_or_else(|| anyhow!("atlas without dimensions"))?;
+                    let first_copies = u
+                        .second
+                        .as_ref()
+                        .map(|s| s.first_copies)
+                        .unwrap_or(plan.copies.len());
+                    let pic1 = self.decode_atlas_bgra(
+                        dims.0,
+                        dims.1,
+                        u.intra,
+                        u.data,
+                        f.id,
+                        plan.packed_444,
+                    )?;
+                    paste_bgra(
+                        &pic1.0,
+                        pic1.1,
+                        pic1.2,
+                        &plan.copies[..first_copies],
+                        dst,
+                        self.w,
+                        self.h,
+                    )?;
+                    if let Some(second) = u.second.as_ref() {
+                        let pic2 = self.decode_atlas_bgra(
+                            second.size.0,
+                            second.size.1,
+                            second.intra,
+                            second.data,
+                            f.id,
+                            plan.packed_444,
+                        )?;
+                        paste_bgra(
+                            &pic2.0,
+                            pic2.1,
+                            pic2.2,
+                            &plan.copies[first_copies..],
+                            dst,
+                            self.w,
+                            self.h,
+                        )?;
+                    }
+                }
+                Route::Masked => {
+                    let (pw, ph) = decode_bgra(
+                        &mut self.full,
+                        u.data,
+                        f.id as i64,
+                        false,
+                        &mut self.scratch,
+                    )?;
+                    if (pw, ph) != (self.w, self.h) {
+                        bail!(
+                            "masked picture is {pw}x{ph}, canvas is {}x{}",
+                            self.w,
+                            self.h
+                        );
+                    }
+                    paste_bgra(&self.scratch, pw, ph, &plan.copies, dst, self.w, self.h)?;
+                }
+                Route::Full | Route::Still => bail!("unexpected region route"),
             }
-            Route::Full | Route::Still => bail!("unexpected region route"),
+            Ok(())
+        })();
+        if let Err(e) = res {
+            // A partially updated canvas or a canvas whose base id is gone must not be reused:
+            // the caller recovers with an invalidate/keyframe.
+            self.canvas = None;
+            self.canvas_id = None;
+            return Err(e);
         }
-        self.canvas = Some(next.clone());
+        self.canvas = Some(canvas.clone());
         self.canvas_id = Some(f.id);
         Ok(Decoded {
             w: self.w,
             h: self.h,
-            bgra: next,
+            bgra: canvas,
             capture_us: f.capture_us,
         })
     }
 
-    fn decode_atlas(
+    #[allow(clippy::type_complexity)]
+    fn decode_atlas_bgra(
         &mut self,
         w: u16,
         h: u16,
         intra: bool,
         data: &[u8],
         id: u32,
-    ) -> Result<Picture> {
+        packed: bool,
+    ) -> Result<(Vec<u8>, u32, u32)> {
         let mut track = if let Some(i) = self.tracks.iter().position(|t| t.w == w && t.h == h) {
             let t = self.tracks.remove(i);
             if !intra && !t.ready {
@@ -246,8 +399,9 @@ impl Compositor {
                 ready: false,
             }
         };
-        let pic = decode_nv12(&mut track.dec, data, id as i64);
-        track.ready = pic.is_ok();
+        let mut out = Vec::new();
+        let decoded = decode_bgra(&mut track.dec, data, id as i64, packed, &mut out);
+        track.ready = decoded.is_ok();
         self.tracks.push(track);
         let len = self.tracks.len();
         if len > MAX_ACTIVE {
@@ -255,13 +409,14 @@ impl Compositor {
                 t.ready = false;
             }
         }
-        pic
+        let (dw, dh) = decoded?;
+        Ok((out, dw, dh))
     }
 
     #[cfg(test)]
     fn test_canvas(size: (u32, u32), canvas: Vec<u8>, id: u32) -> Result<Self> {
         let mut c = Self::new(false, false, size)?;
-        c.canvas = Some(canvas);
+        c.canvas = Some(BgraFrame::from_vec(canvas));
         c.canvas_id = Some(id);
         Ok(c)
     }
@@ -275,133 +430,83 @@ impl Compositor {
     }
 }
 
-fn decode_nv12(dec: &mut Decoder, data: &[u8], id: i64) -> Result<Picture> {
-    let mut out: Option<Picture> = None;
+fn decode_bgra(
+    dec: &mut Decoder,
+    data: &[u8],
+    id: i64,
+    packed: bool,
+    out: &mut Vec<u8>,
+) -> Result<(u32, u32)> {
+    let mut dims = (0u32, 0u32);
+    let mut ok = false;
     dec.feed_nv12(data, id, &mut |y, uv, w, h, ys, uvs, _pts| {
-        out = Some(Picture {
-            w,
-            h,
-            y: y.to_vec(),
-            uv: uv.to_vec(),
-            ys: ys as usize,
-            uvs: uvs as usize,
-        });
+        let room = if packed { h / 2 } else { h };
+        let Some(need) = (w as usize)
+            .checked_mul(room as usize)
+            .and_then(|v| v.checked_mul(4))
+        else {
+            out.clear();
+            dims = (0, 0);
+            ok = false;
+            return;
+        };
+        if out.len() != need {
+            // SAFETY: nv12_to_bgra writes every byte of the `need` destination bytes before
+            // returning true (swscale converts all rows, including alpha). On failure the
+            // uninitialised length is discarded without reading.
+            out.clear();
+            out.reserve(need);
+            unsafe {
+                out.set_len(need);
+            }
+        }
+        if crate::avdec::nv12_to_bgra(y, ys as usize, uv, uvs as usize, w, h, packed, out) {
+            dims = (w, room);
+            ok = true;
+        } else {
+            out.clear();
+            dims = (0, 0);
+            ok = false;
+        }
     })?;
-    out.ok_or_else(|| anyhow!("decoder produced no picture"))
-}
-
-fn picture_from_flat(bytes: Vec<u8>, w: u32, h: u32) -> Result<Picture> {
-    let ys = w as usize;
-    let uvs = w as usize;
-    let ylen = ys * h as usize;
-    let uvlen = uvs * (h as usize / 2);
-    if bytes.len() != ylen + uvlen {
-        bail!(
-            "inline picture has {} bytes, expected {}",
-            bytes.len(),
-            ylen + uvlen
-        );
+    if !ok {
+        bail!("decoder produced no usable picture");
     }
-    let uv = bytes[ylen..].to_vec();
-    let mut y = bytes;
-    y.truncate(ylen);
-    Ok(Picture {
-        w,
-        h,
-        y,
-        uv,
-        ys,
-        uvs,
-    })
+    Ok(dims)
 }
 
-#[inline]
-fn rgb(y: u8, cb: u8, cr: u8) -> [u8; 4] {
-    // BT.709 studio range -> full-range RGB, fixed point (4096 = 1.0), returned as BGRA
-    // (Gdk MemoryFormat::B8g8r8a8).
-    let y = (y as i32 - 16) * 4768; // 255 * 4096 / 219
-    let cb = (cb as i32 - 128) * 4663; // 255 * 4096 / 224
-    let cr = (cr as i32 - 128) * 4663;
-    let r = (y + cr * 1613 / 1024).clamp(0, 255 * 4096) >> 12;
-    let g = (y - (cb * 192 + cr * 479) / 1024).clamp(0, 255 * 4096) >> 12;
-    let b = (y + cb * 1900 / 1024).clamp(0, 255 * 4096) >> 12;
-    [b as u8, g as u8, r as u8, 255]
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paste_rect(
-    pic: &Picture,
-    src_x: u32,
-    src_y: u32,
-    dst_x: u32,
-    dst_y: u32,
-    w: u32,
-    h: u32,
+fn paste_bgra(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    copies: &[Move],
     canvas: &mut [u8],
     cw: u32,
     ch: u32,
-    packed: bool,
 ) -> Result<()> {
-    let room_h = if packed { pic.h / 2 } else { pic.h };
-    if src_x + w > pic.w || src_y + h > room_h || dst_x + w > cw || dst_y + h > ch {
-        bail!("region patch out of bounds ({src_x},{src_y} {w}x{h})");
-    }
-    if packed && src_y + pic.h / 2 + h > pic.h {
-        bail!("packed chroma out of bounds");
-    }
-    for dy in 0..h {
-        let sy = src_y + dy;
-        for dx in 0..w {
-            let sx = src_x + dx;
-            let yy = pic.y_at(sx, sy);
-            let (cb, cr) = if packed {
-                (pic.packed_cb(sx, sy), pic.y_at(sx, sy + pic.h / 2))
-            } else {
-                pic.uv_pair(sx, sy)
-            };
-            let px = rgb(yy, cb, cr);
-            let off = ((dst_y + dy) as usize * cw as usize + (dst_x + dx) as usize) * 4;
-            canvas[off..off + 4].copy_from_slice(&px);
+    let sstride = sw as usize * 4;
+    let dstride = cw as usize * 4;
+    for m in copies {
+        let w = m.dst.w as u32;
+        let h = m.dst.h as u32;
+        let sx = m.src_x as u32;
+        let sy = m.src_y as u32;
+        let dx = m.dst.x as u32;
+        let dy = m.dst.y as u32;
+        if sx + w > sw || sy + h > sh || dx + w > cw || dy + h > ch {
+            bail!("region patch out of bounds ({sx},{sy} {w}x{h})");
+        }
+        if src.len() < sh as usize * sstride || canvas.len() < ch as usize * dstride {
+            bail!("region buffer too small");
+        }
+        let len = w as usize * 4;
+        for row in 0..h as usize {
+            let so = (sy as usize + row) * sstride + sx as usize * 4;
+            let doff = (dy as usize + row) * dstride + dx as usize * 4;
+            canvas[doff..doff + len].copy_from_slice(&src[so..so + len]);
         }
     }
     Ok(())
-}
-
-fn paste_copies(
-    pic: &Picture,
-    copies: &[Move],
-    canvas: &mut [u8],
-    cw: u32,
-    ch: u32,
-    packed: bool,
-) -> Result<()> {
-    for m in copies {
-        paste_rect(
-            pic,
-            m.src_x as u32,
-            m.src_y as u32,
-            m.dst.x as u32,
-            m.dst.y as u32,
-            m.dst.w as u32,
-            m.dst.h as u32,
-            canvas,
-            cw,
-            ch,
-            packed,
-        )?;
-    }
-    Ok(())
-}
-
-fn paste_copies_slice(
-    pic: &Picture,
-    copies: &[Move],
-    canvas: &mut [u8],
-    cw: u32,
-    ch: u32,
-    packed: bool,
-) -> Result<()> {
-    paste_copies(pic, copies, canvas, cw, ch, packed)
 }
 
 fn copy_move(old: &[u8], next: &mut [u8], cw: u32, ch: u32, m: &Move) -> Result<()> {
@@ -428,29 +533,44 @@ mod tests {
     use super::*;
     use uulan_core::regions::Rect;
 
-    fn nv12_pic(w: u32, h: u32, y: u8, cb: u8, cr: u8) -> Picture {
-        Picture {
-            w,
-            h,
-            y: vec![y; (w * h) as usize],
-            uv: [vec![cb; 4], vec![cr; 4]].concat(),
-            ys: w as usize,
-            uvs: w as usize,
-        }
-    }
-
     #[test]
     fn bt709_conversion_mid_gray_and_colors() {
-        // Studio-range mid gray (Y=126) -> ~128; neutral chroma 128.
-        let g = rgb(126, 128, 128);
-        assert!(
-            (g[0] as i32 - 128).abs() <= 1
-                && (g[1] as i32 - 128).abs() <= 1
-                && (g[2] as i32 - 128).abs() <= 1
-        );
-        assert_eq!(g[3], 255);
-        let red = rgb(81, 90, 240); // saturated red-ish (BGRA)
-        assert!(red[2] > 200 && red[1] < 80 && red[0] < 80);
+        // Studio-range mid gray (Y=126, Cb=Cr=128) -> ~128 BGRA.
+        let mut gray = vec![0u8; 4 * 2 * 4];
+        assert!(crate::avdec::nv12_to_bgra(
+            &[126u8; 8],
+            4,
+            &[128u8; 4],
+            4,
+            4,
+            2,
+            false,
+            &mut gray
+        ));
+        for p in gray.chunks_exact(4) {
+            assert_eq!(p[3], 255);
+            assert!(
+                (p[0] as i32 - 128).abs() <= 2
+                    && (p[1] as i32 - 128).abs() <= 2
+                    && (p[2] as i32 - 128).abs() <= 2
+            );
+        }
+        // BT.709 studio red: Y=63, Cb=102, Cr=228 -> red-ish BGRA.
+        let mut red = vec![0u8; 4 * 2 * 4];
+        assert!(crate::avdec::nv12_to_bgra(
+            &[63u8; 8],
+            4,
+            &[102, 228, 102, 228],
+            4,
+            4,
+            2,
+            false,
+            &mut red
+        ));
+        for p in red.chunks_exact(4) {
+            assert_eq!(p[3], 255);
+            assert!(p[2] > 200 && p[1] < 80 && p[0] < 80, "{p:?}");
+        }
     }
 
     #[test]
@@ -498,37 +618,39 @@ mod tests {
     #[test]
     fn paste_420_and_packed_444_use_direct_nv12_samples() {
         let mut canvas = vec![0u8; 4 * 2 * 4];
-        let p420 = Picture {
-            w: 4,
-            h: 2,
-            y: vec![126; 8],
-            uv: vec![128; 8],
-            ys: 4,
-            uvs: 4,
-        };
-        paste_rect(&p420, 0, 0, 0, 0, 4, 2, &mut canvas, 4, 2, false).unwrap();
+        assert!(crate::avdec::nv12_to_bgra(
+            &[126; 8],
+            4,
+            &[128; 4],
+            4,
+            4,
+            2,
+            false,
+            &mut canvas
+        ));
         assert!(canvas
             .chunks_exact(4)
-            .all(|p| p[3] == 255 && (p[0] as i32 - 128).abs() <= 1));
+            .all(|p| p[3] == 255 && (p[0] as i32 - 128).abs() <= 2));
         // Packed 4:4:4: luma plane carries Y in its upper half and Cr in its lower half;
         // the chroma plane carries one Cb byte per pixel.
         let mut y = vec![126u8; 4 * 4];
         for i in 4 * 2..4 * 4 {
             y[i] = 128;
         }
-        let packed = Picture {
-            w: 4,
-            h: 4,
-            y,
-            uv: vec![128; 4 * 2],
-            ys: 4,
-            uvs: 4,
-        };
         let mut c2 = vec![0u8; 4 * 2 * 4];
-        paste_rect(&packed, 0, 0, 0, 0, 4, 2, &mut c2, 4, 2, true).unwrap();
+        assert!(crate::avdec::nv12_to_bgra(
+            &y,
+            4,
+            &[128; 4 * 2],
+            4,
+            4,
+            4,
+            true,
+            &mut c2
+        ));
         assert!(c2
             .chunks_exact(4)
-            .all(|p| p[3] == 255 && (p[0] as i32 - 128).abs() <= 1));
+            .all(|p| p[3] == 255 && (p[0] as i32 - 128).abs() <= 2));
     }
 
     #[test]
@@ -598,7 +720,13 @@ mod tests {
     fn encode_h264_nv12(w: u32, h: u32, y: &[u8], uv: &[u8]) -> Option<Vec<u8>> {
         use std::io::Write;
         use std::process::{Command, Stdio};
-        let raw = format!("/tmp/uulan-region-test-{}.nv12", std::process::id());
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_RAW: AtomicU64 = AtomicU64::new(0);
+        let raw = format!(
+            "/tmp/uulan-region-test-{}-{}.nv12",
+            std::process::id(),
+            NEXT_RAW.fetch_add(1, Ordering::Relaxed)
+        );
         let mut f = std::fs::File::create(&raw).ok()?;
         f.write_all(y).ok()?;
         f.write_all(uv).ok()?;
@@ -716,6 +844,76 @@ mod tests {
     }
 
     #[test]
+    fn plain_buffers_preserve_shared_snapshots_when_reused() {
+        let (w, h) = (512u32, 384u32);
+        let frame = |id: u32, luma: u8| -> Option<Frame> {
+            let y = vec![luma; (w * h) as usize];
+            let uv = vec![128u8; (w * h / 2) as usize];
+            Some(Frame {
+                id,
+                key: true,
+                region: false,
+                data: encode_h264_nv12(w, h, &y, &uv)?,
+                capture_us: None,
+                first_pkt_us: 0,
+                assembled_us: 0,
+                had_nack: false,
+            })
+        };
+        let (Some(f1), Some(f2), Some(f3)) = (frame(1, 50), frame(2, 180), frame(3, 230)) else {
+            return;
+        };
+        let at = ((100 * w + 50) * 4) as usize;
+        let mut comp = Compositor::new(false, false, (w, h)).unwrap();
+        let d1 = comp.apply(&f1).expect("first plain picture");
+        let first = d1.bgra[at];
+        assert!(first < 90, "{first}");
+        let d2 = comp.apply(&f2).expect("second plain picture");
+        assert_eq!(d1.bgra[at], first, "displayed snapshot was overwritten");
+        let second = d2.bgra[at];
+        assert!(second > first + 60, "{first} -> {second}");
+        drop(d1);
+        let d3 = comp.apply(&f3).expect("third plain picture");
+        assert_eq!(d2.bgra[at], second, "displayed snapshot was overwritten");
+        assert!(d3.bgra[at] > second + 20, "{second} -> {}", d3.bgra[at]);
+    }
+
+    #[test]
+    fn fast_plain_dmabuf_invalidates_canvas_and_cpu_fallback_keeps_it() {
+        let (w, h) = (512u32, 384u32);
+        let y = vec![180u8; (w * h) as usize];
+        let uv = vec![128u8; (w * h / 2) as usize];
+        let Some(au) = encode_h264_nv12(w, h, &y, &uv) else {
+            return;
+        };
+        let f = Frame {
+            id: 1,
+            key: true,
+            region: false,
+            data: au,
+            capture_us: None,
+            first_pkt_us: 0,
+            assembled_us: 0,
+            had_nack: false,
+        };
+        let mut comp = Compositor::new(false, false, (w, h)).unwrap();
+        comp.canvas = Some(BgraFrame::from_vec(vec![0; (w * h * 4) as usize]));
+        comp.canvas_id = Some(0);
+        match comp.apply_plain_fast(&f).expect("fast plain picture") {
+            PlainFast::Dmabuf(dm) => {
+                assert_eq!((dm.width, dm.height), (w, h));
+                assert!(comp.canvas.is_none());
+                assert_eq!(comp.canvas_id, None);
+            }
+            PlainFast::Cpu(d) => {
+                assert_eq!((d.w, d.h), (w, h));
+                assert_eq!(comp.canvas_id, Some(1));
+                assert!(d.bgra[((100 * w + 100) * 4) as usize] > 100);
+            }
+        }
+    }
+
+    #[test]
     fn packed_444_atlas_decodes_into_bgra_canvas() {
         let (w, h) = (512u32, 384u32);
         let y = vec![126u8; (w * h) as usize];
@@ -788,6 +986,24 @@ mod tests {
     }
 
     #[test]
+    fn failed_plain_decode_invalidates_canvas() {
+        let mut comp = Compositor::test_canvas((16, 16), vec![0; 16 * 16 * 4], 7).unwrap();
+        let bad = Frame {
+            id: 8,
+            key: true,
+            region: false,
+            data: vec![0xff; 64],
+            capture_us: None,
+            first_pkt_us: 0,
+            assembled_us: 0,
+            had_nack: false,
+        };
+        assert!(comp.apply(&bad).is_err());
+        assert!(comp.canvas.is_none());
+        assert_eq!(comp.canvas_id, None);
+    }
+
+    #[test]
     fn decode_moves_packet_updates_canvas_and_ids() {
         use uulan_core::regions::{Plan, Route};
         let plan = Plan {
@@ -811,6 +1027,5 @@ mod tests {
         let u = Update::decode(&pkt, (16, 16), 8).unwrap();
         assert_eq!(u.plan.route, Route::Moves);
         assert_eq!(u.base, 7);
-        let _ = nv12_pic(4, 2, 126, 128, 128);
     }
 }
